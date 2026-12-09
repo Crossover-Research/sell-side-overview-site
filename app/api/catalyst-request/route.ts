@@ -55,10 +55,38 @@ async function sendCliqNotification(text: string): Promise<void> {
   }).catch(() => {});
 }
 
+const escapeHtml = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+// Header and chat fields must never carry line breaks.
+const oneLine = (s: string) => s.replace(/[\r\n]+/g, ' ').trim();
+
+const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+
+const LIMITS = { firstName: 100, lastName: 100, email: 254, firm: 200, orgType: 60, mandate: 1000 } as const;
+
+type Field = keyof typeof LIMITS;
+
+function parseInput(body: unknown): Record<Field, string> | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const raw = body as Record<string, unknown>;
+  const out = {} as Record<Field, string>;
+  for (const key of Object.keys(LIMITS) as Field[]) {
+    const v = raw[key] ?? '';
+    if (typeof v !== 'string') return null;
+    const trimmed = v.trim();
+    if (trimmed.length > LIMITS[key]) return null;
+    out[key] = trimmed;
+  }
+  if (!out.firstName || !out.lastName || !out.firm || !EMAIL_RE.test(out.email)) return null;
+  return out;
+}
+
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const { firstName, lastName, email, firm, orgType, mandate } = body;
+    const input = parseInput(await request.json());
+    if (!input) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
+    const { firstName, lastName, email, firm, orgType, mandate } = input;
 
     // ── Supabase write (service role key. bypasses RLS) ────────────────────
     try {
@@ -82,15 +110,15 @@ export async function POST(request: Request) {
 
     // ── Email + Cliq notification ────────────────────────────────────────────
     const notifyTo    = process.env.NOTIFY_TO_EMAIL ?? 'ian@crossoverresearch.com';
-    const subject     = `New Catalyst Request. ${firstName} ${lastName} · ${firm}`;
+    const subject     = oneLine(`New Catalyst Request. ${firstName} ${lastName} · ${firm}`);
     const htmlBody    = `
       <div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
         <h2 style="margin:0 0 16px">New Catalyst Request</h2>
         <table style="width:100%;border-collapse:collapse;font-size:14px">
-          <tr><td style="padding:8px 0;color:#666;width:120px">Name</td><td><strong>${firstName} ${lastName}</strong></td></tr>
-          <tr><td style="padding:8px 0;color:#666">Email</td><td><a href="mailto:${email}">${email}</a></td></tr>
-          <tr><td style="padding:8px 0;color:#666">Firm</td><td>${firm} (${orgType})</td></tr>
-          <tr><td style="padding:8px 0;color:#666">Target</td><td>${mandate || '—'}</td></tr>
+          <tr><td style="padding:8px 0;color:#666;width:120px">Name</td><td><strong>${escapeHtml(firstName)} ${escapeHtml(lastName)}</strong></td></tr>
+          <tr><td style="padding:8px 0;color:#666">Email</td><td>${escapeHtml(email)}</td></tr>
+          <tr><td style="padding:8px 0;color:#666">Firm</td><td>${escapeHtml(firm)} (${escapeHtml(orgType)})</td></tr>
+          <tr><td style="padding:8px 0;color:#666">Target</td><td>${escapeHtml(mandate) || '—'}</td></tr>
         </table>
         <p style="margin-top:20px;font-size:12px;color:#999">Submitted via sell-side-sample-ts.vercel.app</p>
       </div>
@@ -103,7 +131,7 @@ export async function POST(request: Request) {
     }
 
     // Always send Cliq. guaranteed channel
-    const cliqText = `*New Catalyst Request*\n*Name:* ${firstName} ${lastName}\n*Email:* ${email}\n*Firm:* ${firm} (${orgType})\n*Target:* ${mandate || 'not specified'}${emailSent ? '' : '\n_(email notification failed. check Zoho scopes)_'}`;
+    const cliqText = `*New Catalyst Request*\n*Name:* ${oneLine(`${firstName} ${lastName}`)}\n*Email:* ${email}\n*Firm:* ${oneLine(firm)} (${oneLine(orgType)})\n*Target:* ${oneLine(mandate) || 'not specified'}${emailSent ? '' : '\n_(email notification failed. check Zoho scopes)_'}`;
     await sendCliqNotification(cliqText);
 
     return NextResponse.json({ success: true });
